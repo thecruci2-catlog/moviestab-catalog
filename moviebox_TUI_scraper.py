@@ -1,8 +1,9 @@
 """
-MovieBox catalog scraper -> parallel sharded sync & ~10MB JSON chunks for MoviesTab.
+MovieBox catalog scraper -> fast parallel sharded sync & ~10MB JSON chunks for MoviesTab.
 
 Supports:
   - Parallel sharding (--shard-index 0 --total-shards 8) for fast GitHub Actions runs
+  - Multi-threaded fetching inside each shard for much faster throughput
   - Fresh per-run scraping (does not carry over old progress from prior runs)
   - Pre-classification into `movies`, `series`, `anime`, `short_tv`, and `study`
   - Priority sorting so `catalog_part_1.json` leads with new movies/series, trending & top rated
@@ -14,6 +15,7 @@ Supports:
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import glob
 import hashlib
 import hmac
@@ -21,6 +23,7 @@ import json
 import os
 import random
 import re
+import threading
 import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -44,7 +47,8 @@ HOST_POOL = [
 ]
 
 RETRY_STATUS = {403, 406, 407, 429, 500, 502, 503, 504}
-HTTP_TIMEOUT = 6
+HTTP_TIMEOUT = 4
+WORKERS_PER_SHARD = 8
 
 SECRET_KEY = bytes([
     0xEF, 0xA8, 0x91, 0x97, 0x4E, 0xEC, 0xD3, 0x14,
@@ -99,15 +103,18 @@ SEARCH_SEEDS = [
 ]
 
 PER_PAGE = 20
-MAX_SEARCH_PAGES = 30
-REQUEST_DELAY = 0.04
-MAX_HOMEPAGE_PAGES = 20
+MAX_SEARCH_PAGES = 15
+REQUEST_DELAY = 0.01
+MAX_HOMEPAGE_PAGES = 12
 
 STUDY_KEYWORDS = (
     "study", "studies", "lecture", "lectures", "course", "courses",
     "tutorial", "tutorials", "lesson", "lessons", "exam", "exams",
     "educational", "education", "classroom", "syllabus", "training", "workshop",
 )
+
+PRINT_LOCK = threading.Lock()
+IO_LOCK = threading.Lock()
 
 
 # ------------------------------------------------------------- signing -----
@@ -280,7 +287,7 @@ class MovieBox:
 
     def _raw_request(self, method, path, body=None, token=None):
         start = self.base_idx
-        backoff = 0.05
+        backoff = 0.03
 
         for i in range(len(HOST_POOL)):
             idx = (start + i) % len(HOST_POOL)
@@ -300,9 +307,9 @@ class MovieBox:
                 if status == 429:
                     ra = resp_headers.get("Retry-After", "0") if resp_headers else "0"
                     try:
-                        backoff = min(float(ra), 2.0)
+                        backoff = min(float(ra), 1.0)
                     except ValueError:
-                        backoff = 0.3
+                        backoff = 0.15
                 time.sleep(backoff)
                 continue
 
@@ -345,7 +352,7 @@ class MovieBox:
             if isinstance(val, dict) and val.get("token"):
                 self.token = val["token"]
                 return True
-            time.sleep(0.5)
+            time.sleep(0.25)
         return False
 
     def homepage(self, tab_id, page=1):
@@ -393,7 +400,8 @@ class MovieBox:
 # ------------------------------------------------------------ helpers ------
 
 def log(msg):
-    print(msg, flush=True)
+    with PRINT_LOCK:
+        print(msg, flush=True)
 
 
 NOTICE_MARKERS = [
@@ -669,9 +677,6 @@ def subjects_from_homepage(payload):
 
 
 def classify_category(entry: dict, raw_stype=None) -> str:
-    """
-    Classify item into 'study', 'short_tv', 'anime', 'series', or 'movies'.
-    """
     streams = entry.get("streams") or []
     episodes = entry.get("episodes") or []
     genres = [str(g).lower() for g in (entry.get("genres") or [])]
@@ -1005,18 +1010,20 @@ def load_all_merged_progress() -> dict:
 
 
 def compact_progress(progress_file: str, done: dict):
-    os.makedirs(OUT_DIR, exist_ok=True)
-    tmp = progress_file + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        for entry in done.values():
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    os.replace(tmp, progress_file)
+    with IO_LOCK:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        tmp = progress_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for entry in done.values():
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        os.replace(tmp, progress_file)
 
 
 def append_progress(progress_file: str, entry: dict):
-    os.makedirs(OUT_DIR, exist_ok=True)
-    with open(progress_file, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    with IO_LOCK:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        with open(progress_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 # ---------------------------------------------------------------- main -----
@@ -1173,6 +1180,17 @@ def write_catalog(done: dict):
     }
 
 
+def _fetch_one_title(idx: int, total: int, sid: str, subject: dict, workers: int):
+    client = MovieBox()
+    if not client.login():
+        return idx, sid, subject, None, "login failed"
+    try:
+        entry = subject_to_entry(subject, client, with_streams=True)
+        return idx, sid, subject, entry, None
+    except Exception as exc:
+        return idx, sid, subject, None, str(exc)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Scrape MovieBox catalog into ~10MB JSON chunks.")
     parser.add_argument("--max-titles", type=int, default=0,
@@ -1181,6 +1199,8 @@ def main():
                         help="Current worker shard index (0-based).")
     parser.add_argument("--total-shards", type=int, default=1,
                         help="Total parallel worker shards.")
+    parser.add_argument("--workers", type=int, default=WORKERS_PER_SHARD,
+                        help="Concurrent worker threads per shard.")
     parser.add_argument("--merge-only", action="store_true",
                         help="Merge current run shard files into ~10MB JSON chunks and exit.")
     parser.add_argument("--seeds", default="",
@@ -1278,47 +1298,49 @@ def main():
     if limit:
         pending = pending[:limit]
 
-    log(f"to fetch in this run: {len(pending)}")
+    total_to_fetch = len(pending)
+    log(f"to fetch in this run: {total_to_fetch} (workers={max(1, args.workers)})")
 
-    for i, sid in enumerate(pending, 1):
-        subject = candidates[sid]
-        try:
-            entry = subject_to_entry(subject, mb, with_streams=True)
-        except Exception as exc:
-            log(f"[{i}/{len(pending)}] {sid} FAILED: {exc}")
-            entry = None
+    completed_count = 0
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futures = [
+            pool.submit(_fetch_one_title, idx, total_to_fetch, sid, candidates[sid], args.workers)
+            for idx, sid in enumerate(pending, 1)
+        ]
+        for fut in as_completed(futures):
+            idx, sid, subject, entry, err = fut.result()
+            completed_count += 1
+            if entry:
+                append_progress(progress_file, entry)
+                done[sid] = entry
+                sample_url = ""
+                if idx <= 5:
+                    first_st = next((s.get("url") for s in (entry.get("streams") or []) if s.get("url")), "")
+                    if not first_st:
+                        for ep in (entry.get("episodes") or []):
+                            first_st = next((s.get("url") for s in (ep.get("streams") or []) if s.get("url")), "")
+                            if first_st:
+                                break
+                    if first_st:
+                        sample_url = f" sample_url={first_st}"
+                log(f"[{completed_count}/{total_to_fetch}] {entry['title'][:42]} "
+                    f"[{entry['category']}] streams={len(entry['streams'])} "
+                    f"eps={len(entry['episodes'])}{sample_url}")
+            else:
+                if err:
+                    log(f"[{idx}/{total_to_fetch}] {sid} FAILED: {err}")
+                fallback = subject_to_entry(subject, mb, with_streams=False)
+                if fallback:
+                    fallback["note"] = "details fetch failed"
+                    append_progress(progress_file, fallback)
+                    done[sid] = fallback
+                    log(f"[{completed_count}/{total_to_fetch}] {sid} saved metadata only")
 
-        if entry:
-            append_progress(progress_file, entry)
-            done[sid] = entry
-            sample_url = ""
-            if i <= 5:
-                first_st = next((s.get("url") for s in (entry.get("streams") or []) if s.get("url")), "")
-                if not first_st:
-                    for ep in (entry.get("episodes") or []):
-                        first_st = next((s.get("url") for s in (ep.get("streams") or []) if s.get("url")), "")
-                        if first_st:
-                            break
-                if first_st:
-                    sample_url = f" sample_url={first_st}"
-            log(f"[{i}/{len(pending)}] {entry['title'][:42]} "
-                f"[{entry['category']}] streams={len(entry['streams'])} "
-                f"eps={len(entry['episodes'])}{sample_url}")
-        else:
-            fallback = subject_to_entry(subject, mb, with_streams=False)
-            if fallback:
-                fallback["note"] = "details fetch failed"
-                append_progress(progress_file, fallback)
-                done[sid] = fallback
-                log(f"[{i}/{len(pending)}] {sid} saved metadata only")
-
-        if i % 50 == 0:
-            compact_progress(progress_file, done)
-            if args.total_shards == 1:
-                counts = write_catalog(done)
-                log(f"  checkpoint: {counts['total']} titles across {counts['parts']} chunks")
-
-        time.sleep(REQUEST_DELAY)
+            if completed_count % 100 == 0:
+                compact_progress(progress_file, done)
+                if args.total_shards == 1:
+                    counts = write_catalog(done)
+                    log(f"  checkpoint: {counts['total']} titles across {counts['parts']} chunks")
 
     compact_progress(progress_file, done)
     if args.total_shards == 1:
