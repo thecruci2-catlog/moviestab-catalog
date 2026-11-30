@@ -7,6 +7,7 @@ Supports:
   - Fresh per-run scraping (does not carry over old progress from prior runs)
   - Pre-classification into `movies`, `series`, `anime`, `short_tv`, and `study`
   - Priority sorting so `catalog_part_1.json` leads with new movies/series, trending & top rated
+  - Tail placement so `study`, `short_tv`, and song items land in the final chunk(s)
   - Normalized `genres` lists (Action, Adventure, Sci-Fi, etc.) + genre counts in `index.json`
   - Clean replacement of old `catalog_part_*.json` chunks + updated `index.json`
   - All assigned titles per shard by default (--max-titles 0)
@@ -111,6 +112,11 @@ STUDY_KEYWORDS = (
     "study", "studies", "lecture", "lectures", "course", "courses",
     "tutorial", "tutorials", "lesson", "lessons", "exam", "exams",
     "educational", "education", "classroom", "syllabus", "training", "workshop",
+)
+
+SONG_KEYWORDS = (
+    "song", "songs", "music", "musical", "rhymes", "rhyme",
+    "soundtrack", "ost", "album", "track", "tracks", "karaoke", "lofi", "lo-fi",
 )
 
 PRINT_LOCK = threading.Lock()
@@ -1039,6 +1045,18 @@ def write_validated_json(final_path: str, payload):
     os.replace(tmp_path, final_path)
 
 
+def _is_tail_item(item: dict) -> bool:
+    cat = (item.get("category") or "").strip().lower()
+    if cat in ("study", "short_tv"):
+        return True
+
+    title_low = (item.get("title") or "").lower()
+    desc_low = (item.get("description") or "").lower()
+    genres_low = " ".join(str(g).lower() for g in (item.get("genres") or []))
+    blob = f"{title_low} {desc_low} {genres_low}"
+    return any(re.search(rf"\b{re.escape(kw)}\b", blob) for kw in SONG_KEYWORDS)
+
+
 def _parse_rating(raw) -> float:
     if raw is None:
         return 0.0
@@ -1092,7 +1110,9 @@ def write_catalog(done: dict):
 
     counts_by_cat = {"movies": 0, "series": 0, "anime": 0, "short_tv": 0, "study": 0}
     genre_counts = {}
-    all_items = []
+    main_ranked = []
+    tail_ranked = []
+
     for idx, entry in enumerate(done.values()):
         entry["genres"] = normalize_genres(entry.get("genres"))
         cat = classify_category(entry)
@@ -1100,10 +1120,15 @@ def write_catalog(done: dict):
         counts_by_cat[cat] = counts_by_cat.get(cat, 0) + 1
         for g in (entry.get("genres") or []):
             genre_counts[g] = genre_counts.get(g, 0) + 1
-        all_items.append((idx, entry))
 
-    all_items.sort(key=lambda pair: _priority_sort_key(pair[1], pair[0]))
-    sorted_items = [entry for _, entry in all_items]
+        if _is_tail_item(entry):
+            tail_ranked.append((idx, entry))
+        else:
+            main_ranked.append((idx, entry))
+
+    main_ranked.sort(key=lambda pair: _priority_sort_key(pair[1], pair[0]))
+    tail_ranked.sort(key=lambda pair: _priority_sort_key(pair[1], pair[0]))
+    sorted_items = [entry for _, entry in main_ranked] + [entry for _, entry in tail_ranked]
 
     sorted_genres = dict(sorted(genre_counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
