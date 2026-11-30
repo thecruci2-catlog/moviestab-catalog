@@ -1,5 +1,14 @@
 """
 MovieBox catalog scraper -> parallel sharded sync & ~10MB JSON chunks for MoviesTab.
+
+Supports:
+  - Parallel sharding (--shard-index 0 --total-shards 8) for fast GitHub Actions runs
+  - Fresh per-run scraping (does not carry over old progress from prior runs)
+  - Pre-classification into `movies`, `series`, `anime`, `short_tv`, and `study`
+  - Normalized `genres` lists (Action, Adventure, Sci-Fi, etc.) + genre counts in `index.json`
+  - Clean replacement of old `catalog_part_*.json` chunks + updated `index.json`
+  - All assigned titles per shard by default (--max-titles 0)
+  - Merge mode (--merge-only) to combine current run shard logs into ~10MB chunks
 """
 
 import argparse
@@ -21,7 +30,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(BASE_DIR, "output")
 INDEX_FILE = os.path.join(OUT_DIR, "index.json")
 
-# ~10 MB per chunk for fast mobile downloads
+# ~10 MB per chunk for fast mobile downloads and lower memory overhead
 MAX_CHUNK_BYTES = 10 * 1024 * 1024
 
 HOST_POOL = [
@@ -652,6 +661,9 @@ def subjects_from_homepage(payload):
 
 
 def classify_category(entry: dict, raw_stype=None) -> str:
+    """
+    Classify item into 'study', 'short_tv', 'anime', 'series', or 'movies'.
+    """
     streams = entry.get("streams") or []
     episodes = entry.get("episodes") or []
     genres = [str(g).lower() for g in (entry.get("genres") or [])]
