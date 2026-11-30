@@ -5,6 +5,7 @@ Supports:
   - Parallel sharding (--shard-index 0 --total-shards 8) for fast GitHub Actions runs
   - Fresh per-run scraping (does not carry over old progress from prior runs)
   - Pre-classification into `movies`, `series`, `anime`, `short_tv`, and `study`
+  - Priority sorting so `catalog_part_1.json` leads with new movies/series, trending & top rated
   - Normalized `genres` lists (Action, Adventure, Sci-Fi, etc.) + genre counts in `index.json`
   - Clean replacement of old `catalog_part_*.json` chunks + updated `index.json`
   - All assigned titles per shard by default (--max-titles 0)
@@ -422,6 +423,13 @@ def is_notice_url(url: str | None) -> bool:
     if "macdn.aoneroom.com" in low and "/other/" in low:
         return True
     return False
+
+
+def is_preview_url(url: str | None) -> bool:
+    clean = sanitize_url(url)
+    if not clean:
+        return False
+    return "/preview/" in clean.lower()
 
 
 def b64_decode_loose(s: str):
@@ -936,7 +944,9 @@ def subject_to_entry(subject, moviebox, with_streams=True):
                 continue
             seen.add(key)
             uniq.append(s_clean)
-        return uniq
+
+        non_preview = [s for s in uniq if not is_preview_url(s.get("url"))]
+        return non_preview if non_preview else uniq
 
     entry["streams"] = dedup_stream_list(entry["streams"])
     for ep in entry["episodes"]:
@@ -1022,6 +1032,37 @@ def write_validated_json(final_path: str, payload):
     os.replace(tmp_path, final_path)
 
 
+def _parse_rating(raw) -> float:
+    if raw is None:
+        return 0.0
+    m = re.search(r"(\d+(?:\.\d+)?)", str(raw))
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    return min(val, 10.0) if val >= 0 else 0.0
+
+
+def _parse_year(raw) -> int:
+    yr = extract_year(raw)
+    return int(yr) if yr and yr.isdigit() else 0
+
+
+def _priority_sort_key(item: dict, discovery_rank: int):
+    rating = _parse_rating(item.get("rating"))
+    year = _parse_year(item.get("year"))
+    cat = (item.get("category") or "").lower()
+    is_new_core = 1 if (cat in ("movies", "series") and year >= 2024) else 0
+    is_trending = 1 if discovery_rank < 300 else 0
+
+    priority_score = (
+        rating * 10.0
+        + (year - 1990) * 1.2
+        + (25.0 if is_new_core else 0.0)
+        + (15.0 if is_trending else 0.0)
+    )
+    return (-round(priority_score, 3), -year, -rating, discovery_rank)
+
+
 def write_catalog(done: dict):
     os.makedirs(OUT_DIR, exist_ok=True)
 
@@ -1045,14 +1086,17 @@ def write_catalog(done: dict):
     counts_by_cat = {"movies": 0, "series": 0, "anime": 0, "short_tv": 0, "study": 0}
     genre_counts = {}
     all_items = []
-    for entry in done.values():
+    for idx, entry in enumerate(done.values()):
         entry["genres"] = normalize_genres(entry.get("genres"))
         cat = classify_category(entry)
         entry["category"] = cat
         counts_by_cat[cat] = counts_by_cat.get(cat, 0) + 1
         for g in (entry.get("genres") or []):
             genre_counts[g] = genre_counts.get(g, 0) + 1
-        all_items.append(entry)
+        all_items.append((idx, entry))
+
+    all_items.sort(key=lambda pair: _priority_sort_key(pair[1], pair[0]))
+    sorted_items = [entry for _, entry in all_items]
 
     sorted_genres = dict(sorted(genre_counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
@@ -1062,7 +1106,7 @@ def write_catalog(done: dict):
     generated_files = []
     hasher = hashlib.sha256()
 
-    for item in all_items:
+    for item in sorted_items:
         serialized = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
         encoded = serialized.encode("utf-8")
         hasher.update(encoded)
@@ -1103,7 +1147,7 @@ def write_catalog(done: dict):
     manifest = {
         "version_hash": hasher.hexdigest(),
         "updated_at_epoch": int(time.time()),
-        "total_items": len(all_items),
+        "total_items": len(sorted_items),
         "categories": counts_by_cat,
         "genres": sorted_genres,
         "total_parts": len(generated_files),
@@ -1124,7 +1168,7 @@ def write_catalog(done: dict):
         "short_tv": counts_by_cat["short_tv"],
         "study": counts_by_cat["study"],
         "genres": len(sorted_genres),
-        "total": len(all_items),
+        "total": len(sorted_items),
         "parts": len(generated_files),
     }
 
