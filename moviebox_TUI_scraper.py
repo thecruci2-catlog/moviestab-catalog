@@ -54,6 +54,33 @@ SEARCH_SEEDS = [
     "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
     "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am",
+    "an", "ao", "ap", "aq", "ar", "as", "at", "au", "av", "aw", "ax", "ay", "az",
+    "ba", "be", "bi", "bl", "bo", "br", "bu", "by",
+    "ca", "ce", "ch", "ci", "cl", "co", "cr", "cu",
+    "da", "de", "di", "do", "dr", "du", "dy",
+    "ea", "ec", "ed", "ef", "el", "em", "en", "ep", "er", "es", "et", "ev", "ex",
+    "fa", "fe", "fi", "fl", "fo", "fr", "fu",
+    "ga", "ge", "gh", "gi", "gl", "go", "gr", "gu",
+    "ha", "he", "hi", "ho", "hu",
+    "ia", "id", "ig", "il", "im", "in", "io", "ir", "is", "it",
+    "ja", "je", "ji", "jo", "ju",
+    "ka", "ke", "kh", "ki", "kn", "ko", "kr", "ku", "ky",
+    "la", "le", "li", "lo", "lu", "ly",
+    "ma", "me", "mi", "mo", "mu", "my",
+    "na", "ne", "ni", "no", "nu",
+    "oa", "ob", "oc", "od", "of", "oh", "oi", "ok", "ol", "om", "on", "oo", "op", "or", "os", "ot", "ou", "ov", "ow", "ox",
+    "pa", "pe", "ph", "pi", "pl", "po", "pr", "pu",
+    "qu",
+    "ra", "re", "rh", "ri", "ro", "ru", "ry",
+    "sa", "sc", "se", "sh", "si", "sk", "sl", "sm", "sn", "so", "sp", "sq", "st", "su", "sw", "sy",
+    "ta", "te", "th", "ti", "to", "tr", "ts", "tu", "tw", "ty",
+    "ua", "ub", "uc", "ul", "um", "un", "up", "ur", "us", "ut",
+    "va", "ve", "vi", "vo", "vu",
+    "wa", "we", "wh", "wi", "wo", "wr",
+    "xi", "xu",
+    "ya", "ye", "yi", "yo", "yu",
+    "za", "ze", "zi", "zo",
     "hindi", "tamil", "telugu", "malayalam", "kannada", "bengali", "marathi", "punjabi",
     "korean", "japanese", "chinese", "anime", "movie", "film", "series",
     "season", "part", "story", "life", "king", "queen", "boss", "world",
@@ -62,7 +89,7 @@ SEARCH_SEEDS = [
 ]
 
 PER_PAGE = 20
-MAX_SEARCH_PAGES = 25
+MAX_SEARCH_PAGES = 30
 REQUEST_DELAY = 0.04
 MAX_HOMEPAGE_PAGES = 20
 
@@ -625,9 +652,6 @@ def subjects_from_homepage(payload):
 
 
 def classify_category(entry: dict, raw_stype=None) -> str:
-    """
-    Classify item into 'study', 'short_tv', 'anime', 'series', or 'movies'.
-    """
     streams = entry.get("streams") or []
     episodes = entry.get("episodes") or []
     genres = [str(g).lower() for g in (entry.get("genres") or [])]
