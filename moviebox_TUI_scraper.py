@@ -120,6 +120,12 @@ SONG_KEYWORDS = (
     "soundtrack", "ost", "album", "track", "tracks", "karaoke", "lofi", "lo-fi",
 )
 
+LANG_PATTERN = (
+    r"\b(hindi|english|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|"
+    r"korean|japanese|chinese|french|russian|spanish|arabic|urdu|gujarati|odia)\s*"
+    r"(dub|dubbed|sub|subbed|audio|version|cam|hdrip|webrip|uncut)?\b"
+)
+
 PRINT_LOCK = threading.Lock()
 IO_LOCK = threading.Lock()
 
@@ -1051,12 +1057,7 @@ def _base_title_and_lang(raw_title: str) -> tuple[str, str]:
     lang_match = re.search(r"[\[\(]\s*([^\[\]\(\)]+?)\s*[\]\)]\s*$", title)
     lang = lang_match.group(1).strip() if lang_match else "Original"
     base = re.sub(r"[\[\(][^\[\]\(\)]*[\]\)]", "", title)
-    base = re.sub(
-        r"\b(hindi|english|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|korean|japanese|chinese|french|russian|spanish|arabic)\s*(dub|dubbed|sub|subbed|audio|version)?\b",
-        "",
-        base,
-        flags=re.IGNORECASE,
-    )
+    base = re.sub(LANG_PATTERN, "", base, flags=re.IGNORECASE)
     base = re.sub(r"\s*[-–—:|]+\s*$", "", base)
     base_key = re.sub(r"[^a-z0-9]+", " ", base.lower()).strip()
     return (base_key or title.lower()), lang
