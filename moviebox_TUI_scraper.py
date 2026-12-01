@@ -6,6 +6,7 @@ Supports:
   - Multi-threaded fetching inside each shard for much faster throughput
   - Fresh per-run scraping (does not carry over old progress from prior runs)
   - Pre-classification into `movies`, `series`, `anime`, `short_tv`, and `study`
+  - Grouping same titles across languages into a single entry with `audio_tracks`
   - Priority sorting so `catalog_part_1.json` leads with new movies/series, trending & top rated
   - Tail placement so `study`, `short_tv`, and song items land in the final chunk(s)
   - Normalized `genres` lists (Action, Adventure, Sci-Fi, etc.) + genre counts in `index.json`
@@ -1045,6 +1046,81 @@ def write_validated_json(final_path: str, payload):
     os.replace(tmp_path, final_path)
 
 
+def _base_title_and_lang(raw_title: str) -> tuple[str, str]:
+    title = (raw_title or "").strip()
+    lang_match = re.search(r"[\[\(]\s*([^\[\]\(\)]+?)\s*[\]\)]\s*$", title)
+    lang = lang_match.group(1).strip() if lang_match else "Original"
+    base = re.sub(r"[\[\(][^\[\]\(\)]*[\]\)]", "", title)
+    base = re.sub(
+        r"\b(hindi|english|tamil|telugu|malayalam|kannada|bengali|marathi|punjabi|korean|japanese|chinese|french|russian|spanish|arabic)\s*(dub|dubbed|sub|subbed|audio|version)?\b",
+        "",
+        base,
+        flags=re.IGNORECASE,
+    )
+    base = re.sub(r"\s*[-–—:|]+\s*$", "", base)
+    base_key = re.sub(r"[^a-z0-9]+", " ", base.lower()).strip()
+    return (base_key or title.lower()), lang
+
+
+def group_language_variants(items: list[dict]) -> list[dict]:
+    groups: dict[str, list[dict]] = {}
+    order: list[str] = []
+
+    for item in items:
+        base_key, _ = _base_title_and_lang(item.get("title") or "")
+        if base_key not in groups:
+            groups[base_key] = []
+            order.append(base_key)
+        groups[base_key].append(item)
+
+    grouped_result: list[dict] = []
+    for base_key in order:
+        variants = groups[base_key]
+        if len(variants) == 1:
+            grouped_result.append(variants[0])
+            continue
+
+        primary = dict(variants[0])
+        clean_title = re.sub(r"\s*[\[\(][^\[\]\(\)]*[\]\)]\s*", " ", primary.get("title") or "").strip()
+        clean_title = re.sub(r"\s{2,}", " ", clean_title)
+        if clean_title:
+            primary["title"] = clean_title
+
+        audio_tracks = []
+        seen_track_ids = set()
+        for v in variants:
+            vid = str(v.get("id") or "")
+            _, v_lang = _base_title_and_lang(v.get("title") or "")
+            track_label = v_lang if v_lang and v_lang.lower() != "original" else (v.get("title") or "Default Audio")
+
+            if vid and vid not in seen_track_ids:
+                seen_track_ids.add(vid)
+                audio_tracks.append({
+                    "id": vid,
+                    "label": track_label,
+                    "language": v_lang,
+                    "streams": v.get("streams") or [],
+                    "episodes": v.get("episodes") or [],
+                })
+
+            for d in (v.get("dubs") or []):
+                did = str(d.get("subject_id") or "")
+                if did and did not in seen_track_ids:
+                    seen_track_ids.add(did)
+                    audio_tracks.append({
+                        "id": did,
+                        "label": d.get("label") or d.get("language") or "Dub",
+                        "language": d.get("language") or d.get("label") or "Dub",
+                        "streams": [],
+                        "episodes": [],
+                    })
+
+        primary["audio_tracks"] = audio_tracks
+        grouped_result.append(primary)
+
+    return grouped_result
+
+
 def _is_tail_item(item: dict) -> bool:
     cat = (item.get("category") or "").strip().lower()
     if cat in ("study", "short_tv"):
@@ -1128,7 +1204,8 @@ def write_catalog(done: dict):
 
     main_ranked.sort(key=lambda pair: _priority_sort_key(pair[1], pair[0]))
     tail_ranked.sort(key=lambda pair: _priority_sort_key(pair[1], pair[0]))
-    sorted_items = [entry for _, entry in main_ranked] + [entry for _, entry in tail_ranked]
+    raw_ordered = [entry for _, entry in main_ranked] + [entry for _, entry in tail_ranked]
+    sorted_items = group_language_variants(raw_ordered)
 
     sorted_genres = dict(sorted(genre_counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
