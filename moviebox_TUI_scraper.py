@@ -1154,14 +1154,16 @@ def _priority_sort_key(item: dict, discovery_rank: int):
     cat = (item.get("category") or "").lower()
     is_new_core = 1 if (cat in ("movies", "series") and year >= 2024) else 0
     is_trending = 1 if discovery_rank < 300 else 0
+    has_poster = 1 if item.get("poster") else 0
 
     priority_score = (
         rating * 10.0
         + (year - 1990) * 1.2
         + (25.0 if is_new_core else 0.0)
         + (15.0 if is_trending else 0.0)
+        + (5.0 if has_poster else 0.0)
     )
-    return (-round(priority_score, 3), -year, -rating, discovery_rank)
+    return (-round(priority_score, 3), -year, -rating, -has_poster, discovery_rank)
 
 
 def write_catalog(done: dict):
